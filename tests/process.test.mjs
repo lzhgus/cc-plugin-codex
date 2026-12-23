@@ -4,7 +4,7 @@ import { mkdtemp } from "./helpers.mjs";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { runForeground, spawnDetached, isAlive, killPid, waitForExit, terminatePid } from "../plugins/cc/scripts/lib/process.mjs";
+import { runForeground, spawnDetached, isAlive, isSameProcessAlive, processStartToken, killPid, waitForExit, terminatePid } from "../plugins/cc/scripts/lib/process.mjs";
 
 test("runForeground captures stdout", () => {
   const res = runForeground({ cmd: "node", args: ["-e", "console.log('hi')"] });
@@ -55,4 +55,15 @@ test("isAlive/killPid/waitForExit on a long-running child", async () => {
   assert.equal(exited, true);
   assert.equal(isAlive(pid), false);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("isSameProcessAlive matches on start token and trusts the pid without one", { skip: process.platform === "win32" }, async () => {
+  const token = processStartToken(process.pid);
+  assert.ok(token);
+  await new Promise((r) => setTimeout(r, 1100));
+  assert.equal(processStartToken(process.pid), token); // stable over time
+  assert.equal(isSameProcessAlive(process.pid, token), true);
+  assert.equal(isSameProcessAlive(process.pid, "another process"), false);
+  assert.equal(isSameProcessAlive(process.pid, null), true); // jobs saved before tokens existed
+  assert.equal(isSameProcessAlive(null, token), false);
 });

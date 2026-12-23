@@ -9,6 +9,7 @@
 //   node claude-companion.mjs --selftest
 //   node claude-companion.mjs --tools
 import { createInterface } from "node:readline";
+import { once } from "node:events";
 import { join } from "node:path";
 import {
   ensureDataDir,
@@ -17,12 +18,13 @@ import {
 import {
   newTaskId,
   upsertJob,
+  finishJob,
   getJob,
   listJobsForRepo,
   latestRescueForRepo,
   createJob,
 } from "./lib/state.mjs";
-import { isAlive, killPid, waitForExit, terminatePid } from "./lib/process.mjs";
+import { isSameProcessAlive, processStartToken, terminatePid } from "./lib/process.mjs";
 import * as claude from "./lib/claude.mjs";
 import { resolveDiff, hasChanges } from "./lib/git.mjs";
 import { reviewPrompt, adversarialReviewPrompt, rescuePrompt } from "./lib/prompts.mjs";
@@ -348,20 +350,15 @@ function refreshJob(job) {
   if (!job || job.status !== "running" || !job.logPath) return job;
   // Check liveness before reading the log: a child that writes its result and
   // exits between the two steps must not be mistaken for a failure.
-  // ponytail: a recycled pid reads as alive; store the process start time if that bites.
-  const alive = Boolean(job.pid) && isAlive(job.pid);
+  const alive = isSameProcessAlive(job.pid, job.startToken);
   const log = safeReadText(job.logPath);
   const parsed = renderStreamLog(log);
   if (!parsed.done && alive) return job;
-  const next = {
-    ...job,
+  return finishJob(job.id, {
     status: parsed.done && !parsed.isError ? "completed" : "failed",
     ...(parsed.done ? {} : { error: deadJobError(job, log) }),
     claudeSessionId: job.claudeSessionId || parsed.session_id || null,
-    updatedAt: Date.now(),
-  };
-  upsertJob(next);
-  return next;
+  }) || job;
 }
 
 function deadJobError(job, log) {
@@ -379,13 +376,16 @@ function deadJobError(job, log) {
 async function runCancel({ task_id, repo_path, cwd }) {
   const r = repoOrError({ repo_path, cwd });
   if (r.error) return err(r.error);
-  const jobs = listJobsForRepo(r.repo).filter((j) => j.status === "running");
+  const jobs = refreshJobs(listJobsForRepo(r.repo)).filter((j) => j.status === "running");
   const job = task_id ? jobs.find((j) => j.id === task_id) : jobs[0];
   if (!job) return ok(task_id ? `No running job found with id ${task_id}.` : "No running Claude Code jobs for this repo.");
-  if (job.pid && isAlive(job.pid)) {
-    await terminatePid(job.pid, { graceMs: 800, killTimeoutMs: 3000 });
+  // Record the cancellation before killing, so a concurrent poll does not see a
+  // dead process on a running job and report it as failed.
+  const stored = finishJob(job.id, { status: "cancelled" });
+  if (stored?.status !== "cancelled") return ok(`Job ${job.id} already finished${stored ? ` (${stored.status})` : ""}.`);
+  if (!(await terminatePid(job.pid, { graceMs: 800, killTimeoutMs: 3000 }))) {
+    return err(`Marked job ${job.id} as cancelled, but its process (pid ${job.pid}) is still running.`);
   }
-  upsertJob({ ...job, status: "cancelled" });
   return ok(`Cancelled job ${job.id}.`);
 }
 
@@ -393,7 +393,7 @@ async function runCancel({ task_id, repo_path, cwd }) {
 // Background helpers
 // ---------------------------------------------------------------------------
 
-function startBackground({ kind, repo, opts, label, sessionIdHint }) {
+async function startBackground({ kind, repo, opts, label, sessionIdHint }) {
   ensureDataDir();
   const id = newTaskId();
   const logPath = logPathFor(id);
@@ -402,12 +402,17 @@ function startBackground({ kind, repo, opts, label, sessionIdHint }) {
     outputFormat: "stream-json",
     logPath,
   });
+  if (!pid) {
+    const [e] = await once(child, "error");
+    return err(`Failed to start ${label} in the background: ${e.message}`);
+  }
   children.set(id, child);
   const job = createJob({
     id,
     kind,
     repoRoot: repo,
     pid,
+    startToken: processStartToken(pid),
     logPath,
     model: opts.model || null,
     effort: opts.effort || null,
@@ -485,7 +490,7 @@ async function dispatch(name, args) {
 // ---------------------------------------------------------------------------
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "claude-code-companion", version: "0.1.5" };
+const SERVER_INFO = { name: "claude-code-companion", version: "0.1.6" };
 
 function rpcResult(id, result) {
   return { jsonrpc: "2.0", id, result };

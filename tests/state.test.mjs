@@ -5,6 +5,7 @@ import {
   newTaskId,
   loadJobs,
   upsertJob,
+  finishJob,
   getJob,
   removeJob,
   listJobsForRepo,
@@ -65,5 +66,16 @@ test("removeJob deletes", () => {
     upsertJob(createJob({ id, kind: "rescue", repoRoot: "/tmp/r3" }));
     removeJob(id);
     assert.equal(getJob(id), null);
+  });
+});
+
+test("finishJob only changes running jobs", () => {
+  withTempDataDir(() => {
+    const id = newTaskId();
+    upsertJob(createJob({ id, kind: "rescue", repoRoot: "/tmp/r4" }));
+    assert.equal(finishJob(id, { status: "cancelled" }).status, "cancelled");
+    assert.equal(finishJob(id, { status: "failed", error: "late" }).status, "cancelled");
+    assert.equal(getJob(id).error, undefined);
+    assert.equal(finishJob("missing", { status: "failed" }), null);
   });
 });
