@@ -113,6 +113,18 @@ export function upsertJob(job) {
   });
 }
 
+// Move a job out of "running". The check happens under the lock, so whichever
+// caller finishes a job first wins. Returns the stored job, or null if missing.
+export function finishJob(taskId, patch) {
+  let stored = null;
+  updateJobs((jobs) => jobs.map((j) => {
+    if (j.id !== taskId) return j;
+    stored = j.status === "running" ? { ...j, ...patch, updatedAt: Date.now() } : j;
+    return stored;
+  }));
+  return stored;
+}
+
 export function removeJob(taskId) {
   return updateJobs((jobs) => jobs.filter((j) => j.id !== taskId));
 }

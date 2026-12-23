@@ -66,6 +66,21 @@ export function isAlive(pid) {
   }
 }
 
+// Whether pid is alive and is still the process spawned at spawnedAt (ms), not
+// an unrelated one that reused the pid. A reused pid always started later; the
+// one-minute margin absorbs clock adjustments. If `ps` cannot tell us the start
+// time (e.g. on Windows), trust the pid.
+export function isSameProcessAlive(pid, spawnedAt) {
+  if (!pid || !isAlive(pid)) return false;
+  const res = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+    encoding: "utf8",
+    env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+    timeout: 2000,
+  });
+  const startedAt = Date.parse(`${(res.stdout || "").trim()} UTC`);
+  return Number.isNaN(startedAt) || startedAt <= spawnedAt + 60_000;
+}
+
 // Wait briefly for a pid to exit. Returns true if it exited.
 //
 // This is async on purpose: we must let the event loop run between polls so

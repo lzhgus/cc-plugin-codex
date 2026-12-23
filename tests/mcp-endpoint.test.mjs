@@ -365,7 +365,7 @@ async function withBackgroundJob(body, fn) {
     const started = await call("cc_rescue", { task: "background task", background: true });
     const taskId = started.match(/task id: (cc-[^\s]+)/)[1];
     const pid = Number(started.match(/pid: (\d+)/)[1]);
-    await fn({ call, restart, taskId, pid });
+    await fn({ call, restart, taskId, pid, dataDir });
   } finally {
     mcp.kill();
     for (const dir of [dataDir, fakeDir, repo]) rmSync(dir, { recursive: true, force: true });
@@ -418,4 +418,52 @@ test("background job survives an MCP server restart and keeps its output", async
     assert.match(result, /— completed/);
     assert.match(result, /survived restart/);
   });
+});
+
+test("polling during cc_cancel leaves the job cancelled without a retry hint", async () => {
+  await withBackgroundJob("setInterval(() => {}, 60000);", async ({ call, taskId }) => {
+    let settled = false;
+    const cancel = call("cc_cancel", { task_id: taskId }).finally(() => { settled = true; });
+    while (!settled) await call("cc_status", { task_id: taskId });
+    assert.match(await cancel, /Cancelled/);
+    const result = await call("cc_result", { task_id: taskId });
+    assert.match(result, /— cancelled/);
+    assert.doesNotMatch(result, /Retry|ended without/);
+  });
+});
+
+test("cc_cancel does not kill an unrelated process that reused the job's pid", { skip: process.platform === "win32" }, async () => {
+  await withBackgroundJob("setInterval(() => {}, 60000);", async ({ call, taskId, pid, dataDir }) => {
+    try {
+      // Backdate the job so its live pid looks like a much newer process.
+      const file = join(dataDir, "jobs.json");
+      const data = JSON.parse(readFileSync(file, "utf8"));
+      data.jobs[0].createdAt -= 3_600_000;
+      writeFileSync(file, JSON.stringify(data));
+
+      assert.match(await call("cc_cancel", { task_id: taskId }), /No running job/);
+      process.kill(pid, 0); // throws if the process was killed
+      assert.match(await call("cc_status", { task_id: taskId }), /\[failed\]/);
+    } finally {
+      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+  });
+});
+
+test("background spawn failure returns an error and records no job", { skip: process.platform === "win32" }, async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "cc-data-"));
+  const repo = makeRepo();
+  const fakePath = join(dataDir, "claude");
+  writeFileSync(fakePath, "#!/bin/sh\n", { mode: 0o644 }); // not executable
+  const mcp = spawnMcp(envWith(fakePath, dataDir), repo);
+  try {
+    const start = await rpc(mcp, 1, "tools/call", { name: "cc_rescue", arguments: { task: "x", background: true } });
+    assert.equal(start.result.isError, true);
+    assert.match(textOf(start), /Failed to start rescue.*EACCES/);
+    const status = await rpc(mcp, 2, "tools/call", { name: "cc_status", arguments: {} });
+    assert.match(textOf(status), /No Claude Code jobs/);
+  } finally {
+    mcp.kill();
+    for (const dir of [dataDir, repo]) rmSync(dir, { recursive: true, force: true });
+  }
 });
