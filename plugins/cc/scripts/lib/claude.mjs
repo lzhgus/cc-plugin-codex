@@ -124,19 +124,18 @@ export function exec(opts) {
   };
 }
 
-// Spawn claude in the background, logging to logPath. Returns { pid }.
+// Spawn claude in the background, logging to logPath. Returns { pid, child }.
 export function execBackground(opts) {
   const bin = claudePath();
   if (!bin) throw new Error("claude binary not found on PATH");
   const args = buildArgs(opts);
-  const { pid } = spawnDetached({
+  return spawnDetached({
     cmd: bin,
     args,
     cwd: opts.cwd,
     env: opts.env,
     logPath: opts.logPath,
   });
-  return { pid };
 }
 
 // Parse `claude -p --output-format json` stdout. Returns {} if unparseable.

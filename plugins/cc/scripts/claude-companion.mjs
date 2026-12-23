@@ -320,8 +320,14 @@ async function runResult({ task_id, repo_path, cwd }) {
     `Job ${job.id} — ${job.kind} — ${job.status}`,
     job.claudeSessionId ? `Claude session: ${job.claudeSessionId}` : (parsed.session_id ? `(session from log: ${parsed.session_id})` : "Claude session: (none)"),
     ``,
-    parsed.text || "(no output)",
+    job.status === "failed" && !log ? "(no output)" : parsed.text || "(no output)",
   ];
+  if (job.error) {
+    out.push("", job.error);
+    // stream-json events are already rendered above; show what is left (stderr).
+    const plain = log.split("\n").filter((l) => l.trim() && !l.startsWith("{")).join("\n");
+    if (plain) out.push("", "Log output:", tailLog(plain, 20));
+  }
   if (job.status === "running" && !parsed.done) out.push("", "(job still running)");
   if (job.claudeSessionId || parsed.session_id) {
     const sid = job.claudeSessionId || parsed.session_id;
@@ -334,18 +340,40 @@ function refreshJobs(jobs) {
   return jobs.map(refreshJob);
 }
 
+// Children spawned by this server process, by task id. Only used to report exit
+// status; after a server restart we fall back to the persisted pid.
+const children = new Map();
+
 function refreshJob(job) {
   if (!job || job.status !== "running" || !job.logPath) return job;
-  const parsed = renderStreamLog(safeReadText(job.logPath));
-  if (!parsed.done) return job;
+  // Check liveness before reading the log: a child that writes its result and
+  // exits between the two steps must not be mistaken for a failure.
+  // ponytail: a recycled pid reads as alive; store the process start time if that bites.
+  const alive = Boolean(job.pid) && isAlive(job.pid);
+  const log = safeReadText(job.logPath);
+  const parsed = renderStreamLog(log);
+  if (!parsed.done && alive) return job;
   const next = {
     ...job,
-    status: parsed.isError ? "failed" : "completed",
+    status: parsed.done && !parsed.isError ? "completed" : "failed",
+    ...(parsed.done ? {} : { error: deadJobError(job, log) }),
     claudeSessionId: job.claudeSessionId || parsed.session_id || null,
     updatedAt: Date.now(),
   };
   upsertJob(next);
   return next;
+}
+
+function deadJobError(job, log) {
+  const child = children.get(job.id);
+  let exit = "exit status unavailable";
+  if (child?.signalCode) exit = `signal ${child.signalCode}`;
+  else if (child && child.exitCode !== null) exit = `exit code ${child.exitCode}`;
+  return [
+    `Claude process (pid ${job.pid ?? "none"}) ended without writing a result (${exit}).`,
+    `Log: ${job.logPath}${log ? "" : " (empty)"}`,
+    "Retry the task; if it fails again, run it with background: false to see the error directly.",
+  ].join("\n");
 }
 
 async function runCancel({ task_id, repo_path, cwd }) {
@@ -369,11 +397,12 @@ function startBackground({ kind, repo, opts, label, sessionIdHint }) {
   ensureDataDir();
   const id = newTaskId();
   const logPath = logPathFor(id);
-  const { pid } = claude.execBackground({
+  const { pid, child } = claude.execBackground({
     ...opts,
     outputFormat: "stream-json",
     logPath,
   });
+  children.set(id, child);
   const job = createJob({
     id,
     kind,
@@ -456,7 +485,7 @@ async function dispatch(name, args) {
 // ---------------------------------------------------------------------------
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "claude-code-companion", version: "0.1.4" };
+const SERVER_INFO = { name: "claude-code-companion", version: "0.1.5" };
 
 function rpcResult(id, result) {
   return { jsonrpc: "2.0", id, result };

@@ -1,6 +1,6 @@
 // Process spawning helpers for the cc companion.
 import { spawn, spawnSync } from "node:child_process";
-import { createWriteStream, existsSync, unlinkSync } from "node:fs";
+import { appendFileSync, closeSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { ensureDir } from "./fs.mjs";
 
@@ -25,22 +25,27 @@ export function runForeground({ cmd, args, cwd, env, timeoutMs, input }) {
 }
 
 // Spawn a detached child whose combined stdout/stderr is appended to logPath.
-// Returns { pid, child, logStream }. The caller must keep the logStream open
-// for the lifetime of the child (or call child.unref() and close later).
+// The child writes to the log file directly rather than through a pipe, so it
+// keeps running and logging after this process exits. Returns { pid, child }.
 export function spawnDetached({ cmd, args, cwd, env, logPath }) {
   ensureDir(dirname(logPath));
-  const logStream = createWriteStream(logPath, { flags: "a" });
-  const child = spawn(cmd, args || [], {
-    cwd,
-    env: { ...process.env, ...(env || {}) },
-    stdio: ["ignore", "pipe", "pipe"],
-    detached: true,
-  });
-  child.stdout.on("data", (d) => logStream.write(d));
-  child.stderr.on("data", (d) => logStream.write(d));
-  child.on("exit", () => { try { logStream.end(); } catch { /* ignore */ } });
-  child.unref();
-  return { pid: child.pid, child, logStream };
+  const logFd = openSync(logPath, "a");
+  try {
+    const child = spawn(cmd, args || [], {
+      cwd,
+      env: { ...process.env, ...(env || {}) },
+      stdio: ["ignore", logFd, logFd],
+      detached: true,
+    });
+    // Without a listener, a failed spawn would crash the MCP server.
+    child.on("error", (err) => {
+      try { appendFileSync(logPath, `${err.message}\n`); } catch { /* ignore */ }
+    });
+    child.unref();
+    return { pid: child.pid, child };
+  } finally {
+    closeSync(logFd);
+  }
 }
 
 export function killPid(pid, signal = "SIGTERM") {

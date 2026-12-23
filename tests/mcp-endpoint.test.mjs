@@ -342,3 +342,80 @@ test("cc_rescue background marks completed jobs from stream-json result", async 
     rmSync(fakeDir, { recursive: true, force: true });
   }
 });
+
+
+// Start a background rescue against a custom fake `claude` body, handing the
+// test an MCP client plus a `restart` that replaces the server process.
+async function withBackgroundJob(body, fn) {
+  const dataDir = mkdtempSync(join(tmpdir(), "cc-data-"));
+  const fakeDir = mkdtempSync(join(tmpdir(), "cc-fake-"));
+  const repo = makeRepo();
+  const fakePath = join(fakeDir, "claude");
+  writeFileSync(fakePath, `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
+  let mcp = spawnMcp(envWith(fakePath, dataDir), repo);
+  let id = 1;
+  const call = async (name, args = {}) => textOf(await rpc(mcp, id++, "tools/call", { name, arguments: args }));
+  const restart = async () => {
+    const closed = new Promise((resolve) => mcp.child.once("close", resolve));
+    mcp.kill();
+    await closed;
+    mcp = spawnMcp(envWith(fakePath, dataDir), repo);
+  };
+  try {
+    const started = await call("cc_rescue", { task: "background task", background: true });
+    const taskId = started.match(/task id: (cc-[^\s]+)/)[1];
+    const pid = Number(started.match(/pid: (\d+)/)[1]);
+    await fn({ call, restart, taskId, pid });
+  } finally {
+    mcp.kill();
+    for (const dir of [dataDir, fakeDir, repo]) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("background job that dies with an empty log becomes failed with diagnostics", async () => {
+  await withBackgroundJob("process.exit(3);", async ({ call, taskId }) => {
+    const status = await pollUntil(() => call("cc_status", { task_id: taskId }), (t) => /\[failed\]/.test(t));
+    assert.match(status, /\[failed\]/);
+    const result = await call("cc_result", { task_id: taskId });
+    assert.match(result, /— failed/);
+    assert.match(result, /exit code 3/);
+    assert.match(result, /\.log \(empty\)/);
+    assert.match(result, /[Rr]etry/);
+    assert.doesNotMatch(result, /still running|no output yet/);
+  });
+});
+
+test("failed background job surfaces plain-text stderr from the log", async () => {
+  await withBackgroundJob("console.error('Invalid API key'); process.exitCode = 1;", async ({ call, taskId }) => {
+    const result = await pollUntil(() => call("cc_result", { task_id: taskId }), (t) => /— failed/.test(t));
+    assert.match(result, /— failed/);
+    assert.match(result, /Invalid API key/);
+  });
+});
+
+test("a restarted server reconciles a job whose process is gone", async () => {
+  await withBackgroundJob("setInterval(() => {}, 60000);", async ({ call, restart, taskId, pid }) => {
+    await restart();
+    assert.match(await call("cc_status", { task_id: taskId }), /\[running\]/);
+    process.kill(pid, "SIGKILL");
+    const result = await pollUntil(() => call("cc_result", { task_id: taskId }), (t) => /— failed/.test(t));
+    assert.match(result, /— failed/);
+    assert.match(result, /exit status unavailable/);
+  });
+});
+
+test("background job survives an MCP server restart and keeps its output", async () => {
+  const body = `setTimeout(() => {
+    console.log(JSON.stringify({ type: "result", result: "survived restart", session_id: "sess-survive" }));
+  }, 1000);`;
+  await withBackgroundJob(body, async ({ call, restart, taskId }) => {
+    await restart();
+    const result = await pollUntil(
+      () => call("cc_result", { task_id: taskId }),
+      (t) => !/— running/.test(t),
+      { timeoutMs: 5000 },
+    );
+    assert.match(result, /— completed/);
+    assert.match(result, /survived restart/);
+  });
+});
