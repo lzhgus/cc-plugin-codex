@@ -24,7 +24,7 @@ import {
   latestRescueForRepo,
   createJob,
 } from "./lib/state.mjs";
-import { isSameProcessAlive, terminatePid } from "./lib/process.mjs";
+import { isSameProcessAlive, processStartToken, terminatePid } from "./lib/process.mjs";
 import * as claude from "./lib/claude.mjs";
 import { resolveDiff, hasChanges } from "./lib/git.mjs";
 import { reviewPrompt, adversarialReviewPrompt, rescuePrompt } from "./lib/prompts.mjs";
@@ -350,7 +350,7 @@ function refreshJob(job) {
   if (!job || job.status !== "running" || !job.logPath) return job;
   // Check liveness before reading the log: a child that writes its result and
   // exits between the two steps must not be mistaken for a failure.
-  const alive = isSameProcessAlive(job.pid, job.createdAt);
+  const alive = isSameProcessAlive(job.pid, job.startToken);
   const log = safeReadText(job.logPath);
   const parsed = renderStreamLog(log);
   if (!parsed.done && alive) return job;
@@ -412,6 +412,7 @@ async function startBackground({ kind, repo, opts, label, sessionIdHint }) {
     kind,
     repoRoot: repo,
     pid,
+    startToken: processStartToken(pid),
     logPath,
     model: opts.model || null,
     effort: opts.effort || null,

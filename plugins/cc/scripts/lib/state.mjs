@@ -140,7 +140,7 @@ export function latestRescueForRepo(repoRoot) {
   return jobs.find((j) => j.status === "running") || jobs[0] || null;
 }
 
-export function createJob({ id, kind, repoRoot, pid, logPath, model, effort, claudeSessionId, args }) {
+export function createJob({ id, kind, repoRoot, pid, startToken, logPath, model, effort, claudeSessionId, args }) {
   const now = Date.now();
   return {
     id,
@@ -148,6 +148,7 @@ export function createJob({ id, kind, repoRoot, pid, logPath, model, effort, cla
     repoRoot,
     status: "running",
     pid: pid ?? null,
+    startToken: startToken ?? null,
     logPath,
     claudeSessionId: claudeSessionId || null,
     model: model || null,

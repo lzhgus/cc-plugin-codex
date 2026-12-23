@@ -435,10 +435,11 @@ test("polling during cc_cancel leaves the job cancelled without a retry hint", a
 test("cc_cancel does not kill an unrelated process that reused the job's pid", { skip: process.platform === "win32" }, async () => {
   await withBackgroundJob("setInterval(() => {}, 60000);", async ({ call, taskId, pid, dataDir }) => {
     try {
-      // Backdate the job so its live pid looks like a much newer process.
+      // Change the recorded start token so the live pid looks like another process.
       const file = join(dataDir, "jobs.json");
       const data = JSON.parse(readFileSync(file, "utf8"));
-      data.jobs[0].createdAt -= 3_600_000;
+      assert.ok(data.jobs[0].startToken);
+      data.jobs[0].startToken = "another process";
       writeFileSync(file, JSON.stringify(data));
 
       assert.match(await call("cc_cancel", { task_id: taskId }), /No running job/);

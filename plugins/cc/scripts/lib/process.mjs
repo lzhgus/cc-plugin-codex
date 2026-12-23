@@ -1,6 +1,6 @@
 // Process spawning helpers for the cc companion.
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, openSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ensureDir } from "./fs.mjs";
 
@@ -66,19 +66,34 @@ export function isAlive(pid) {
   }
 }
 
-// Whether pid is alive and is still the process spawned at spawnedAt (ms), not
-// an unrelated one that reused the pid. A reused pid always started later; the
-// one-minute margin absorbs clock adjustments. If `ps` cannot tell us the start
-// time (e.g. on Windows), trust the pid.
-export function isSameProcessAlive(pid, spawnedAt) {
-  if (!pid || !isAlive(pid)) return false;
+// An opaque value identifying when pid started, or null if unavailable (e.g. on
+// Windows). Compare for equality only. Linux uses the raw start tick because
+// `ps` derives lstart from the current clock there, so it shifts when the clock
+// is adjusted; on macOS lstart is fixed when the process starts.
+export function processStartToken(pid) {
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // Field 22 (starttime), counted from after the "(comm)" field, which may contain spaces.
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] || null;
+    } catch {
+      return null;
+    }
+  }
   const res = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
     encoding: "utf8",
     env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
     timeout: 2000,
   });
-  const startedAt = Date.parse(`${(res.stdout || "").trim()} UTC`);
-  return Number.isNaN(startedAt) || startedAt <= spawnedAt + 60_000;
+  return (res.status === 0 && res.stdout.trim()) || null;
+}
+
+// Whether pid is alive and is still the process startToken was taken from, not
+// an unrelated one that reused the pid. Trusts the pid if either token is missing.
+export function isSameProcessAlive(pid, startToken) {
+  if (!pid || !isAlive(pid)) return false;
+  const current = startToken && processStartToken(pid);
+  return !current || current === startToken;
 }
 
 // Wait briefly for a pid to exit. Returns true if it exited.
