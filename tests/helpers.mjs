@@ -66,9 +66,11 @@ if (fmt === "stream-json") {
   for (const line of JSON.parse(events)) process.stdout.write(JSON.stringify(line) + "\\n");
   ${hang ? "setInterval(() => {}, 60000); process.stdout.write('');" : "process.exit(0);"}
 }
-// default json
-process.stdout.write(JSON.stringify({ result: ${JSON.stringify(result)}, session_id: ${JSON.stringify(sessionId)}, is_error: false, total_cost_usd: 0.001 }) + "\\n");
-process.exit(0);
+else {
+  // default json
+  process.stdout.write(JSON.stringify({ result: ${JSON.stringify(result)}, session_id: ${JSON.stringify(sessionId)}, is_error: false, total_cost_usd: 0.001 }) + "\\n");
+  process.exit(0);
+}
 `;
   writeFileSync(fakePath, script, { mode: 0o755 });
   return { fakePath, dir };
